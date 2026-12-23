@@ -689,3 +689,132 @@ rm -rf /tmp/hsw.d /tmp/a /tmp/p /tmp/h; /etc/init.d/hotspot restart; echo ALL-OK
 else echo "Script is incomplete, copy it again"; fi
 /etc/init.d/uhttpd restart
 echo "Admin: http://$IP:2081/cgi-bin/admin"
+
+
+# ---- Telegram order notification with Approve/Cancel buttons ----
+cat > /usr/bin/tg <<'TG'
+#!/bin/sh
+F=/etc/hotspot/telegram
+[ -s $F ] && . $F
+api() { # method data [timeout]
+	uclient-fetch -q -T ${3:-10} -O - --post-data="$2" "https://api.telegram.org/bot$TG_TOKEN/$1" 2>/dev/null
+}
+enc() { echo "$1" | sed 's/%/%25/g; s/&/%26/g; s/+/%2B/g; s/ /+/g'; }
+say() { api sendMessage "chat_id=$TG_CHAT&text=$(enc "$1")" >/dev/null; }
+j() { jsonfilter -s "$r" -e "$1" 2>/dev/null; }
+
+D=/etc/hotspot
+adm() { echo "$1" | REQUEST_METHOD=POST HTTP_HOST=tg HTTP_REFERER=http://tg/ CONTENT_LENGTH=${#1} /www-hsadm/cgi-bin/admin >/dev/null 2>&1; }
+devices() {
+	T=/tmp/tgdev; : > $T
+	awk '$6=="br-lan" && $3=="0x2"{print $1, tolower($4)}' /proc/net/arp > $T.arp
+	while read -r ip mac; do { ping -c1 -W1 $ip >/dev/null 2>&1 && echo "$ip $mac" >> $T; } & done < $T.arp
+	wait
+	n=$(wc -l < $T)
+	[ $n -gt 0 ] || { say "No device connected"; return; }
+	{
+		echo "table ip tgmon { chain f { type filter hook forward priority 10; policy accept;"
+		while read -r ip mac; do echo "ip saddr $ip counter"; echo "ip daddr $ip counter"; done < $T
+		echo "} }"
+	} > $T.nft
+	nft delete table ip tgmon 2>/dev/null
+	nft -f $T.nft; sleep 5
+	nft list table ip tgmon > $T.cnt
+	nft delete table ip tgmon
+	say "Connected devices: $n"
+	while read -r ip mac; do
+		name=$(awk -v m="$mac" '$1==m{sub(/^[^ ]+ */,""); print; exit}' $D/names)
+		[ -n "$name" ] || name=$(awk -v m="$mac" 'tolower($2)==m{print $4; exit}' /tmp/dhcp.leases)
+		# bytes in 5 seconds to Mbps
+		spd=$(awk -v i="$ip" '$1=="ip" && $3==i { for(k=1;k<=NF;k++) if($k=="bytes") v[$2]=$(k+1)*8/5000000 } END{printf "Down %.2f Mbps, Up %.2f Mbps", v["daddr"], v["saddr"]}' $T.cnt)
+		lim=$(awk -v m="$mac" '$1==m{printf "%.1f Mbps", $2*8/1000; exit}' $D/limits)
+		st=""; b="b"; bt="Block"
+		grep -q "^$mac" $D/blocked && { st=" [BLOCKED]"; b="u"; bt="Unblock"; }
+		api sendMessage "chat_id=$TG_CHAT&text=$(enc "$name$st")%0A$ip%0A$mac%0A$(enc "$spd")%0ALimit:+$(enc "${lim:-package default}")&reply_markup={\"inline_keyboard\":[[{\"text\":\"$bt\",\"callback_data\":\"$b:$mac\"}],[{\"text\":\"1M\",\"callback_data\":\"l1:$mac\"},{\"text\":\"2M\",\"callback_data\":\"l2:$mac\"},{\"text\":\"5M\",\"callback_data\":\"l5:$mac\"},{\"text\":\"Default\",\"callback_data\":\"l0:$mac\"}]]}" >/dev/null
+	done < $T
+}
+
+case "$1" in
+order) # trx text
+	[ -s $F ] || exit 0
+	api sendMessage "chat_id=$TG_CHAT&text=$(enc "$3")&reply_markup={\"inline_keyboard\":[[{\"text\":\"✅Approve\",\"callback_data\":\"ok:$2\"},{\"text\":\"❌Cancel\",\"callback_data\":\"no:$2\"}]]}" >/dev/null;;
+daemon)
+	off=0
+	while true; do
+		[ -s $F ] || { sleep 30; continue; }
+		. $F
+		r=$(api getUpdates "offset=$off&limit=1&timeout=30&allowed_updates=[\"message\",\"callback_query\"]" 40) || { sleep 10; continue; }
+		u=$(j '@.result[0].update_id')
+		[ -n "$u" ] || { sleep 2; continue; }
+		off=$((u + 1))
+		if [ "$(j '@.result[0].message.from.id')" = "$TG_CHAT" ]; then
+			case "$(j '@.result[0].message.text')" in /devices*) devices;; esac
+		fi
+		data=$(j '@.result[0].callback_query.data')
+		[ -n "$data" ] || continue
+		# only the owner can press the buttons
+		[ "$(j '@.result[0].callback_query.from.id')" = "$TG_CHAT" ] || continue
+		cb=$(j '@.result[0].callback_query.id')
+		mid=$(j '@.result[0].callback_query.message.message_id')
+		act=${data%%:*}
+		mac=$(echo "${data#*:}" | tr -cd '0-9a-f:')
+		case "$act" in
+		b) adm "do=block&mac=$mac"; say "Blocked: $mac - send /devices to unblock"; continue;;
+		u) adm "do=unblock&mac=$mac"; say "Unblocked: $mac"; continue;;
+		l1|l2|l5|l0)
+			v=${act#l}; adm "do=limit&mac=$mac&speed=$v&su=Mbps"
+			[ $v = 0 ] && say "Limit removed: $mac" || say "Limit $v Mbps: $mac"
+			continue;;
+		esac
+		tx=$(echo "${data#*:}" | tr -cd 'A-Z0-9')
+		api answerCallbackQuery "callback_query_id=$cb" >/dev/null
+		if [ -z "$tx" ] || ! grep -q "|$tx|" /etc/hotspot/orders; then
+			say "TrxID $tx: already done or not found"
+		elif [ "$act" = ok ] || [ "$act" = no ]; then
+			# same code as the admin panel buttons
+			adm "do=$act&trx=$tx"
+			if grep -q "|$tx|" /etc/hotspot/orders; then say "TrxID $tx: failed, use admin panel"
+			elif [ "$act" = ok ]; then say "✅ Approved: $tx - internet is on"
+			else say "❌ Cancelled: $tx"; fi
+		fi
+		api editMessageReplyMarkup "chat_id=$TG_CHAT&message_id=$mid" >/dev/null
+	done;;
+*)
+	[ -n "$1" ] || { echo "Use: tg BOT_TOKEN"; exit 1; }
+	/etc/init.d/tgbot stop 2>/dev/null
+	TG_TOKEN=$1
+	id=$(api getUpdates "offset=0" | grep -o '"chat":{"id":-*[0-9]*' | tail -n1 | grep -o '[-0-9]*$')
+	[ -n "$id" ] || { echo "Chat not found. Send 'hi' to your bot, then run again."; exit 1; }
+	printf "TG_TOKEN='%s'\nTG_CHAT='%s'\n" "$1" "$id" > $F
+	chmod 600 $F
+	TG_CHAT=$id
+	say "Router connected. New orders will arrive here."
+	/etc/init.d/tgbot restart
+	echo "OK - check Telegram";;
+esac
+TG
+chmod +x /usr/bin/tg
+
+cat > /etc/init.d/tgbot <<'INIT'
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+start_service() {
+	procd_open_instance
+	procd_set_param command /bin/sh /usr/bin/tg daemon
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+INIT
+chmod +x /etc/init.d/tgbot
+sed -i '/\/usr\/bin\/tg /d' /www-hs/cgi-bin/portal
+sed -i '/>> \$D\/orders$/a\
+/usr/bin/tg order "$tx" "New order: $pd, $pp Tk, Phone $ph, TrxID $tx" </dev/null >/dev/null 2>&1 \&' /www-hs/cgi-bin/portal
+/etc/init.d/tgbot enable
+/etc/init.d/tgbot restart
+echo "TELEGRAM BUTTONS READY"
+
+# ---- final check ----
+[ -e /lib/libustream-ssl.so ] || echo "WARNING: HTTPS support missing, Telegram will not work. Install libustream-mbedtls and ca-bundle."
+echo "DONE. Admin: http://$IP:2081/cgi-bin/admin (user: root)"
+echo "Telegram (optional): tg BOT_TOKEN"
